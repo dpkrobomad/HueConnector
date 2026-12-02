@@ -70,6 +70,21 @@ The log shows a **setup code** (and a QR code). In the Home app, tap **+ → Add
 
 To set your own code, put a value like `"pincode": "031-45-154"` in `config.json`. Avoid simple codes like `111-11-111`, which HomeKit rejects. Pairing data is stored in `hueconnector.state`. Delete that file to reset pairing, and remove the accessory from the Home app too.
 
+### Two Apple IDs without a home hub
+
+A HomeKit accessory can belong to only one Home, and sharing a Home with someone else needs a home hub (Apple TV or HomePod). Without a hub, give each Apple ID its own copy of the light. Both copies control the same bulb over one Bluetooth connection and stay in sync:
+
+```json
+"homekit": {
+  "homes": [
+    {},
+    {"name": "Bedroom Light", "pincode": "482-61-937"}
+  ]
+}
+```
+
+Each entry is a separate accessory with its own setup code. The first uses `homekit.port`, `state_file` and `pincode`, so an existing pairing keeps working. Each later entry gets the next port (`51827`, ...) and its own state file (`hueconnector-2.state`, ...) unless you set `port`, `state_file` or `pincode` on it. Pair the first from one iPhone and the second from the other. Allow the extra TCP ports through any firewall. Neither Home gets remote access without a hub, and automations are set up separately in each Home.
+
 ## Config reference
 
 | Key | Default | Meaning |
@@ -84,6 +99,7 @@ To set your own code, put a value like `"pincode": "031-45-154"` in `config.json
 | `homekit.enabled` | `true` | Turns the HomeKit accessory on or off |
 | `homekit.port` | `51826` | HAP port |
 | `homekit.pincode` | random | Setup code in `XXX-XX-XXX` format |
+| `homekit.homes` | `[]` | Extra HomeKit pairings for other Apple IDs. See *Two Apple IDs without a home hub* |
 | `http.enabled` | `false` | Turns the Shortcuts HTTP API on or off |
 | `http.token` | `null` | If set, requests need the header `Authorization: Bearer <token>` |
 

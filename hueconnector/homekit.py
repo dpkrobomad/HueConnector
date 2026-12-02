@@ -30,10 +30,9 @@ def hs_to_xy(hue: float, sat: float) -> Tuple[float, float]:
 class HueLight(Accessory):
     category = CATEGORY_LIGHTBULB
 
-    def __init__(self, driver, display_name: str, bulb: HueBulb, http_api=None) -> None:
+    def __init__(self, driver, display_name: str, bulb: HueBulb) -> None:
         super().__init__(driver, display_name)
         self.bulb = bulb
-        self.http_api = http_api
 
         chars = ["On", "Brightness"]
         if bulb.color_temperature:
@@ -66,16 +65,6 @@ class HueLight(Accessory):
             serial_number=bulb.address.replace(":", ""),
         )
         bulb.add_listener(self._on_bulb_state)
-
-    async def run(self) -> None:
-        await self.bulb.start()
-        if self.http_api is not None:
-            await self.http_api.start()
-
-    async def stop(self) -> None:
-        if self.http_api is not None:
-            await self.http_api.stop()
-        await self.bulb.stop()
 
     # HomeKit -> bulb
     def _on_homekit_set(self, values: Dict[str, Any]) -> None:

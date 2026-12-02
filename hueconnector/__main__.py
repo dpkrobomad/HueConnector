@@ -72,25 +72,58 @@ async def _run_http_only(cfg) -> None:
     await bulb.stop()
 
 
-def _run(args) -> None:
-    cfg = load_config(args.config)
-    if not cfg["homekit"]["enabled"]:
-        if not cfg["http"]["enabled"]:
-            raise SystemExit("Both homekit and http are disabled in the config; nothing to do.")
-        asyncio.run(_run_http_only(cfg))
-        return
-
+async def _run_homekit(cfg) -> None:
     from pyhap.accessory_driver import AccessoryDriver
+    from zeroconf.asyncio import AsyncZeroconf
 
     from .homekit import HueLight
 
-    hk = cfg["homekit"]
-    pincode = hk["pincode"].encode() if hk["pincode"] else None
-    driver = AccessoryDriver(port=hk["port"], persist_file=hk["state_file"], pincode=pincode)
+    loop = asyncio.get_running_loop()
     bulb = _make_bulb(cfg)
-    driver.add_accessory(HueLight(driver, cfg["name"], bulb, http_api=_make_http(cfg, bulb)))
-    signal.signal(signal.SIGTERM, driver.signal_handler)
-    driver.start()  # blocks; prints the setup code / QR while unpaired
+    http = _make_http(cfg, bulb)
+    zc = AsyncZeroconf()
+    drivers = []
+    for home in cfg["homekit"]["homes"]:
+        pincode = home["pincode"].encode() if home["pincode"] else None
+        driver = AccessoryDriver(
+            loop=loop,
+            port=home["port"],
+            persist_file=home["state_file"],
+            pincode=pincode,
+            async_zeroconf_instance=zc,
+        )
+        driver.add_accessory(HueLight(driver, home["name"], bulb))
+        drivers.append(driver)
+
+    stop = asyncio.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop.set)
+
+    await bulb.start()
+    if http:
+        await http.start()
+    try:
+        for driver in drivers:
+            await driver.async_start()  # prints the setup code / QR while unpaired
+            log.info("HomeKit accessory %r on port %d", driver.accessory.display_name, driver.state.port)
+        await stop.wait()
+    finally:
+        for driver in drivers:
+            await driver.async_stop()
+        await zc.async_close()
+        if http:
+            await http.stop()
+        await bulb.stop()
+
+
+def _run(args) -> None:
+    cfg = load_config(args.config)
+    if cfg["homekit"]["enabled"]:
+        asyncio.run(_run_homekit(cfg))
+    elif cfg["http"]["enabled"]:
+        asyncio.run(_run_http_only(cfg))
+    else:
+        raise SystemExit("Both homekit and http are disabled in the config; nothing to do.")
 
 
 def main(argv=None) -> None:
