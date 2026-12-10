@@ -100,8 +100,37 @@ Each entry is a separate accessory with its own setup code. The first uses `home
 | `homekit.port` | `51826` | HAP port |
 | `homekit.pincode` | random | Setup code in `XXX-XX-XXX` format |
 | `homekit.homes` | `[]` | Extra HomeKit pairings for other Apple IDs. See *Two Apple IDs without a home hub* |
+| `alexa.enabled` | `false` | Turns the emulated Hue Bridge for Alexa on or off |
+| `alexa.port` | `80` | Port the Hue API listens on |
+| `alexa.advertise_port` | `80` | Port told to the Echo. Keep at 80 unless a proxy forwards elsewhere |
+| `alexa.advertise_ip` | auto | LAN address told to the Echo |
 | `http.enabled` | `false` | Turns the Shortcuts HTTP API on or off |
 | `http.token` | `null` | If set, requests need the header `Authorization: Bearer <token>` |
+
+## Optional: Amazon Alexa (emulated Hue Bridge)
+
+The bridge can also pretend to be a Philips Hue Bridge on your network, so an Echo finds the light by itself. Nothing goes through the cloud and no Alexa skill is needed. Alexa gets on/off and brightness, plus colour temperature when `color_temperature` is on.
+
+```json
+"alexa": {"enabled": true}
+```
+
+Restart the service, then say "Alexa, discover devices" or use **Devices → + → Add Device → Light → Philips Hue → Discover** in the Alexa app. The Echo must be on the same network as the bridge.
+
+Echo only looks for Hue bridges on **port 80**:
+
+- **Nothing else on port 80:** allow the service to bind it by adding `AmbientCapabilities=CAP_NET_BIND_SERVICE` under `[Service]` in the systemd unit (`sudo systemctl edit hueconnector`).
+- **A web server already on port 80:** set `"port": 8081` and keep `"advertise_port": 80`, then have that server forward the Hue paths. For nginx, inside the existing `server { listen 80; ... }` block:
+
+  ```nginx
+  location = /description.xml { proxy_pass http://127.0.0.1:8081; }
+  location = /api             { proxy_pass http://127.0.0.1:8081; }
+  location /api/hueconnector  { proxy_pass http://127.0.0.1:8081; }
+  ```
+
+  These only match paths the Hue emulation uses, so other `/api/` routes on that server keep working.
+
+Discovery also needs UDP port 1900 (SSDP) reachable on the bridge.
 
 ## Optional: iPhone Shortcuts via HTTP
 

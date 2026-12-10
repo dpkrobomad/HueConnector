@@ -1,0 +1,292 @@
+"""Emulated Philips Hue Bridge so an Amazon Echo can find and control the bulb.
+
+Echo devices look for Hue bridges on the local network with SSDP, read
+/description.xml from port 80, then use a handful of Hue REST endpoints:
+
+  POST /api                          create a user (always succeeds)
+  GET  /api/{user}                   full state
+  GET  /api/{user}/lights            every light
+  GET  /api/{user}/lights/{id}       one light
+  PUT  /api/{user}/lights/{id}/state on / bri / ct
+
+Every request lands on the same HueBulb as HomeKit and the HTTP API.
+
+Alexa always talks to port 80. If something else already owns port 80, run
+this on another port and have that server forward /description.xml, POST /api
+and /api/<username>/ here (see the README).
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import socket
+import struct
+from typing import Any, Dict, Optional
+
+from aiohttp import web
+
+from .bulb import MAX_LEVEL, MAX_MIREDS, MIN_LEVEL, MIN_MIREDS, HueBulb
+
+log = logging.getLogger(__name__)
+
+SSDP_ADDR = "239.255.255.250"
+SSDP_PORT = 1900
+LIGHT_ID = "1"
+USERNAME = "hueconnector"  # handed to every client; lets a proxy route /api/hueconnector/ here
+_ST_MATCH = ("ssdp:all", "upnp:rootdevice", "urn:schemas-upnp-org:device:basic:1")
+
+
+def local_ip() -> str:
+    """The LAN address other devices reach this machine on."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect(("192.0.2.1", 9))  # no packet is sent
+        return s.getsockname()[0]
+
+
+def _ids(seed: str) -> Dict[str, str]:
+    digest = hashlib.sha1(seed.encode()).hexdigest()
+    mac = digest[:12]
+    return {
+        "mac": ":".join(mac[i : i + 2] for i in range(0, 12, 2)),
+        "bridgeid": (mac[:6] + "fffe" + mac[6:]).upper(),
+        "serial": mac,
+        "uuid": f"2f402f80-da50-11e1-9b23-{mac}",
+        "light_uid": "00:17:88:01:" + ":".join(digest[12 + i : 14 + i] for i in range(0, 8, 2)) + "-0b",
+    }
+
+
+class EmulatedHue:
+    def __init__(
+        self,
+        bulb: HueBulb,
+        name: str,
+        *,
+        host: str = "0.0.0.0",
+        port: int = 80,
+        advertise_ip: Optional[str] = None,
+        advertise_port: int = 80,
+    ) -> None:
+        self.bulb = bulb
+        self.name = name
+        self.host = host
+        self.port = port
+        self.advertise_ip = advertise_ip
+        self.advertise_port = advertise_port
+        self.ids = _ids(f"{bulb.address}|{name}")
+        self._runner: Optional[web.AppRunner] = None
+        self._ssdp: Optional[asyncio.DatagramTransport] = None
+
+    # ---------------------------------------------------------------- lifecycle
+
+    async def start(self) -> None:
+        ip = self.advertise_ip or local_ip()
+        self._ip = ip
+        app = web.Application(middlewares=[self._log])
+        app.router.add_get("/description.xml", self.description)
+        app.router.add_post("/api", self.create_user)
+        app.router.add_post("/api/", self.create_user)
+        app.router.add_get("/api/{user}", self.full_state)
+        app.router.add_get("/api/{user}/config", self.config)
+        app.router.add_get("/api/{user}/lights", self.lights)
+        app.router.add_get("/api/{user}/lights/{id}", self.light)
+        app.router.add_put("/api/{user}/lights/{id}/state", self.set_state)
+        self._runner = web.AppRunner(app, access_log=None)
+        await self._runner.setup()
+        await web.TCPSite(self._runner, self.host, self.port).start()
+
+        loop = asyncio.get_running_loop()
+        self._ssdp, _ = await loop.create_datagram_endpoint(
+            lambda: _SsdpResponder(self), sock=_multicast_socket(ip)
+        )
+        log.info(
+            "Emulated Hue bridge for Alexa: http://%s:%d (advertised as %s:%d)",
+            self.host, self.port, ip, self.advertise_port,
+        )
+
+    async def stop(self) -> None:
+        if self._ssdp is not None:
+            self._ssdp.close()
+            self._ssdp = None
+        if self._runner is not None:
+            await self._runner.cleanup()
+            self._runner = None
+
+    # ------------------------------------------------------------------- views
+
+    @web.middleware
+    async def _log(self, request: web.Request, handler):
+        log.debug("Alexa %s %s from %s", request.method, request.path, request.remote)
+        return await handler(request)
+
+    @property
+    def location(self) -> str:
+        return f"http://{self._ip}:{self.advertise_port}/description.xml"
+
+    async def description(self, _request: web.Request) -> web.Response:
+        xml = f"""<?xml version="1.0" encoding="UTF-8" ?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+<specVersion><major>1</major><minor>0</minor></specVersion>
+<URLBase>http://{self._ip}:{self.advertise_port}/</URLBase>
+<device>
+<deviceType>urn:schemas-upnp-org:device:Basic:1</deviceType>
+<friendlyName>HueConnector ({self._ip})</friendlyName>
+<manufacturer>Royal Philips Electronics</manufacturer>
+<manufacturerURL>http://www.philips.com</manufacturerURL>
+<modelDescription>Philips hue Personal Wireless Lighting</modelDescription>
+<modelName>Philips hue bridge 2015</modelName>
+<modelNumber>BSB002</modelNumber>
+<modelURL>http://www.meethue.com</modelURL>
+<serialNumber>{self.ids["serial"]}</serialNumber>
+<UDN>uuid:{self.ids["uuid"]}</UDN>
+<presentationURL>index.html</presentationURL>
+</device>
+</root>
+"""
+        return web.Response(text=xml, content_type="text/xml")
+
+    async def create_user(self, _request: web.Request) -> web.Response:
+        log.info("Alexa paired with the emulated Hue bridge")
+        return web.json_response([{"success": {"username": USERNAME}}])
+
+    def _light_json(self) -> Dict[str, Any]:
+        s = self.bulb.state
+        state: Dict[str, Any] = {
+            "on": bool(s.on),
+            "bri": s.brightness or MAX_LEVEL,
+            "alert": "none",
+            "mode": "homeautomation",
+            "reachable": True,  # Alexa drops "unreachable" lights; commands queue while BLE reconnects
+        }
+        light: Dict[str, Any] = {
+            "state": state,
+            "type": "Dimmable light",
+            "name": self.name,
+            "modelid": "LWB010",
+            "manufacturername": "Philips",
+            "productname": "Hue white lamp",
+            "uniqueid": self.ids["light_uid"],
+            "swversion": "1.46.13_r26312",
+        }
+        if self.bulb.color_temperature:
+            state["ct"] = s.mireds or 366
+            state["colormode"] = "ct"
+            light.update(type="Color temperature light", modelid="LTW012", productname="Hue ambiance lamp")
+            light["capabilities"] = {"control": {"ct": {"min": MIN_MIREDS, "max": MAX_MIREDS}}}
+        return light
+
+    def _config_json(self) -> Dict[str, Any]:
+        return {
+            "name": "HueConnector",
+            "mac": self.ids["mac"],
+            "bridgeid": self.ids["bridgeid"],
+            "modelid": "BSB002",
+            "swversion": "1941132080",
+            "apiversion": "1.41.0",
+            "ipaddress": self._ip,
+            "dhcp": True,
+            "linkbutton": True,
+            "whitelist": {USERNAME: {"name": "Alexa"}},
+        }
+
+    async def full_state(self, _request: web.Request) -> web.Response:
+        return web.json_response(
+            {"lights": {LIGHT_ID: self._light_json()}, "groups": {}, "config": self._config_json()}
+        )
+
+    async def config(self, _request: web.Request) -> web.Response:
+        return web.json_response(self._config_json())
+
+    async def lights(self, _request: web.Request) -> web.Response:
+        return web.json_response({LIGHT_ID: self._light_json()})
+
+    async def light(self, request: web.Request) -> web.Response:
+        if request.match_info["id"] != LIGHT_ID:
+            return _error(3, f"/lights/{request.match_info['id']}", "resource not available")
+        return web.json_response(self._light_json())
+
+    async def set_state(self, request: web.Request) -> web.Response:
+        lid = request.match_info["id"]
+        if lid != LIGHT_ID:
+            return _error(3, f"/lights/{lid}", "resource not available")
+        try:
+            body = json.loads(await request.text() or "{}")
+        except ValueError:
+            return _error(2, f"/lights/{lid}/state", "body contains invalid json")
+        log.info("Alexa set: %s", body)
+
+        changes: Dict[str, Any] = {}
+        result = []
+        prefix = f"/lights/{lid}/state/"
+        if "on" in body:
+            changes["on"] = bool(body["on"])
+            result.append({"success": {prefix + "on": changes["on"]}})
+        if "bri" in body:
+            bri = max(MIN_LEVEL, min(MAX_LEVEL, int(body["bri"])))
+            changes["brightness"] = bri
+            changes.setdefault("on", True)
+            result.append({"success": {prefix + "bri": bri}})
+        if "ct" in body and self.bulb.color_temperature:
+            ct = max(MIN_MIREDS, min(MAX_MIREDS, int(body["ct"])))
+            changes["mireds"] = ct
+            result.append({"success": {prefix + "ct": ct}})
+        if changes:
+            self.bulb.set(**changes)
+        return web.json_response(result)
+
+
+def _error(kind: int, address: str, description: str) -> web.Response:
+    return web.json_response([{"error": {"type": kind, "address": address, "description": description}}])
+
+
+def _multicast_socket(ip: str) -> socket.socket:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if hasattr(socket, "SO_REUSEPORT"):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    sock.bind(("", SSDP_PORT))
+    mreq = struct.pack("4s4s", socket.inet_aton(SSDP_ADDR), socket.inet_aton(ip))
+    sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+    sock.setblocking(False)
+    return sock
+
+
+class _SsdpResponder(asyncio.DatagramProtocol):
+    def __init__(self, hue: EmulatedHue) -> None:
+        self.hue = hue
+        self.transport: Optional[asyncio.DatagramTransport] = None
+
+    def connection_made(self, transport) -> None:
+        self.transport = transport
+
+    def datagram_received(self, data: bytes, addr) -> None:
+        text = data.decode(errors="ignore")
+        if not text.startswith("M-SEARCH"):
+            return
+        st = ""
+        for line in text.split("\r\n"):
+            if line.lower().startswith("st:"):
+                st = line[3:].strip()
+        if st not in _ST_MATCH:
+            return
+        ids = self.hue.ids
+        for st_out, usn in (
+            ("upnp:rootdevice", f"uuid:{ids['uuid']}::upnp:rootdevice"),
+            (f"uuid:{ids['uuid']}", f"uuid:{ids['uuid']}"),
+            ("urn:schemas-upnp-org:device:basic:1", f"uuid:{ids['uuid']}"),
+        ):
+            reply = (
+                "HTTP/1.1 200 OK\r\n"
+                "CACHE-CONTROL: max-age=100\r\n"
+                "EXT:\r\n"
+                f"LOCATION: {self.hue.location}\r\n"
+                "SERVER: Linux/3.14.0 UPnP/1.0 IpBridge/1.41.0\r\n"
+                f"hue-bridgeid: {ids['bridgeid']}\r\n"
+                f"ST: {st_out}\r\n"
+                f"USN: {usn}\r\n"
+                "\r\n"
+            )
+            assert self.transport is not None
+            self.transport.sendto(reply.encode(), addr)
+        log.debug("SSDP reply to %s (ST %s)", addr, st)

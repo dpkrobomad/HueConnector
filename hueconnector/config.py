@@ -13,6 +13,7 @@ DEFAULTS: Dict[str, Any] = {
     "ble": {"connect_timeout": 20, "poll_interval": 30, "command_ttl": 10, "max_backoff": 60},
     "homekit": {"enabled": True, "port": 51826, "state_file": "hueconnector.state", "pincode": None, "homes": []},
     "http": {"enabled": False, "host": "0.0.0.0", "port": 8080, "token": None},
+    "alexa": {"enabled": False, "host": "0.0.0.0", "port": 80, "advertise_ip": None, "advertise_port": 80},
 }
 
 

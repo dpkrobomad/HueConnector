@@ -31,6 +31,29 @@ def _make_http(cfg, bulb):
     return HttpApi(bulb, host=h["host"], port=h["port"], token=h["token"])
 
 
+def _make_services(cfg, bulb):
+    """Extra front ends that share the bulb: HTTP API, emulated Hue bridge for Alexa."""
+    services = []
+    http = _make_http(cfg, bulb)
+    if http:
+        services.append(http)
+    if cfg["alexa"]["enabled"]:
+        from .emulated_hue import EmulatedHue
+
+        a = cfg["alexa"]
+        services.append(
+            EmulatedHue(
+                bulb,
+                cfg["name"],
+                host=a["host"],
+                port=a["port"],
+                advertise_ip=a["advertise_ip"],
+                advertise_port=a["advertise_port"],
+            )
+        )
+    return services
+
+
 async def _scan(args) -> None:
     print(f"Scanning for {args.timeout:.0f}s...")
     results = await discover(timeout=args.timeout, show_all=args.all)
@@ -58,18 +81,20 @@ async def _test(args) -> None:
 
 async def _run_http_only(cfg) -> None:
     bulb = _make_bulb(cfg)
-    http = _make_http(cfg, bulb)
+    services = _make_services(cfg, bulb)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop.set)
     await bulb.start()
-    if http:
-        await http.start()
-    await stop.wait()
-    if http:
-        await http.stop()
-    await bulb.stop()
+    try:
+        for service in services:
+            await service.start()
+        await stop.wait()
+    finally:
+        for service in reversed(services):
+            await service.stop()
+        await bulb.stop()
 
 
 async def _run_homekit(cfg) -> None:
@@ -80,7 +105,7 @@ async def _run_homekit(cfg) -> None:
 
     loop = asyncio.get_running_loop()
     bulb = _make_bulb(cfg)
-    http = _make_http(cfg, bulb)
+    services = _make_services(cfg, bulb)
     zc = AsyncZeroconf()
     drivers = []
     for home in cfg["homekit"]["homes"]:
@@ -100,9 +125,9 @@ async def _run_homekit(cfg) -> None:
         loop.add_signal_handler(sig, stop.set)
 
     await bulb.start()
-    if http:
-        await http.start()
     try:
+        for service in services:
+            await service.start()
         for driver in drivers:
             await driver.async_start()  # prints the setup code / QR while unpaired
             log.info("HomeKit accessory %r on port %d", driver.accessory.display_name, driver.state.port)
@@ -111,8 +136,8 @@ async def _run_homekit(cfg) -> None:
         for driver in drivers:
             await driver.async_stop()
         await zc.async_close()
-        if http:
-            await http.stop()
+        for service in reversed(services):
+            await service.stop()
         await bulb.stop()
 
 
@@ -120,10 +145,10 @@ def _run(args) -> None:
     cfg = load_config(args.config)
     if cfg["homekit"]["enabled"]:
         asyncio.run(_run_homekit(cfg))
-    elif cfg["http"]["enabled"]:
+    elif cfg["http"]["enabled"] or cfg["alexa"]["enabled"]:
         asyncio.run(_run_http_only(cfg))
     else:
-        raise SystemExit("Both homekit and http are disabled in the config; nothing to do.")
+        raise SystemExit("homekit, http and alexa are all disabled in the config; nothing to do.")
 
 
 def main(argv=None) -> None:
