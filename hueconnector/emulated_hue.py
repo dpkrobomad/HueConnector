@@ -23,6 +23,7 @@ import json
 import logging
 import socket
 import struct
+import time
 from typing import Any, Dict, Optional
 
 from aiohttp import web
@@ -35,6 +36,7 @@ SSDP_ADDR = "239.255.255.250"
 SSDP_PORT = 1900
 LIGHT_ID = "1"
 USERNAME = "hueconnector"  # handed to every client; lets a proxy route /api/hueconnector/ here
+COMMAND_HOLD_S = 10.0  # how long a command's values override the bulb's last reported state
 _ST_MATCH = ("ssdp:all", "upnp:rootdevice", "urn:schemas-upnp-org:device:basic:1")
 
 
@@ -75,6 +77,8 @@ class EmulatedHue:
         self.advertise_ip = advertise_ip
         self.advertise_port = advertise_port
         self.ids = _ids(f"{bulb.address}|{name}")
+        self._commanded: Dict[str, Any] = {}
+        self._commanded_at = float("-inf")
         self._runner: Optional[web.AppRunner] = None
         self._ssdp: Optional[asyncio.DatagramTransport] = None
 
@@ -150,11 +154,23 @@ class EmulatedHue:
         log.info("Alexa paired with the emulated Hue bridge")
         return web.json_response([{"success": {"username": USERNAME}}])
 
-    def _light_json(self) -> Dict[str, Any]:
+    def _reported(self) -> Dict[str, Any]:
+        """Bulb state, with just-commanded values on top while the BLE write is in flight.
+
+        Alexa reads the light back right after a PUT and reports a problem if it
+        doesn't match what it asked for.
+        """
         s = self.bulb.state
+        values = {"on": bool(s.on), "brightness": s.brightness or MAX_LEVEL, "mireds": s.mireds or 366}
+        if time.monotonic() - self._commanded_at < COMMAND_HOLD_S:
+            values.update(self._commanded)
+        return values
+
+    def _light_json(self) -> Dict[str, Any]:
+        v = self._reported()
         state: Dict[str, Any] = {
-            "on": bool(s.on),
-            "bri": s.brightness or MAX_LEVEL,
+            "on": v["on"],
+            "bri": v["brightness"],
             "alert": "none",
             "mode": "homeautomation",
             "reachable": True,  # Alexa drops "unreachable" lights; commands queue while BLE reconnects
@@ -170,7 +186,7 @@ class EmulatedHue:
             "swversion": "1.46.13_r26312",
         }
         if self.bulb.color_temperature:
-            state["ct"] = s.mireds or 366
+            state["ct"] = v["mireds"]
             state["colormode"] = "ct"
             light.update(type="Color temperature light", modelid="LTW012", productname="Hue ambiance lamp")
             light["capabilities"] = {"control": {"ct": {"min": MIN_MIREDS, "max": MAX_MIREDS}}}
@@ -232,6 +248,9 @@ class EmulatedHue:
             changes["mireds"] = ct
             result.append({"success": {prefix + "ct": ct}})
         if changes:
+            fresh = time.monotonic() - self._commanded_at < COMMAND_HOLD_S
+            self._commanded = {**self._commanded, **changes} if fresh else dict(changes)
+            self._commanded_at = time.monotonic()
             self.bulb.set(**changes)
         return web.json_response(result)
 
