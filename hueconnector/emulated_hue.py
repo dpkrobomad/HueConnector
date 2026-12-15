@@ -79,6 +79,8 @@ class EmulatedHue:
         self.strips = {str(i + 2): strip for i, strip in enumerate(strips)}
         # then each strip's music mode, a dimmable light whose level is the mic sensitivity
         self.music = {str(i + 2 + len(strips)): strip for i, strip in enumerate(strips)}
+        # Alexa reads back exactly what it set; remember ct/xy it chose for each strip
+        self._strip_mode: Dict[str, Dict[str, Any]] = {}
         self.name = name
         self.host = host
         self.port = port
@@ -202,7 +204,7 @@ class EmulatedHue:
 
     def _all_lights(self) -> Dict[str, Any]:
         out = {LIGHT_ID: self._light_json()}
-        out.update({lid: self._strip_json(strip) for lid, strip in self.strips.items()})
+        out.update({lid: self._strip_json(lid, strip) for lid, strip in self.strips.items()})
         out.update({lid: self._music_json(strip) for lid, strip in self.music.items()})
         return out
 
@@ -245,12 +247,16 @@ class EmulatedHue:
             strip.set(**changes)
         return web.json_response(result)
 
-    @staticmethod
-    def _strip_json(strip: LedStrip) -> Dict[str, Any]:
+    def _strip_json(self, lid: str, strip: LedStrip) -> Dict[str, Any]:
         st = strip.state
         r, g, b = colorsys.hsv_to_rgb(st.hue / 360.0, st.saturation / 100.0, 1.0)
         x, y = rgb_to_xy(r, g, b)
-        return {
+        mode = self._strip_mode.get(lid, {})
+        if mode.get("hs") != (st.hue, st.saturation):
+            mode = {}  # colour changed elsewhere (HomeKit, music mode)
+        if "xy" in mode:
+            x, y = mode["xy"]
+        out = {
             "state": {
                 "on": st.on,
                 "bri": max(MIN_LEVEL, min(MAX_LEVEL, round(st.brightness * MAX_LEVEL / 100))),
@@ -272,6 +278,11 @@ class EmulatedHue:
             "uniqueid": _strip_uid(strip.address),
             "swversion": "1.46.13_r26312",
         }
+        if "ct" in mode:
+            out["state"].update(ct=mode["ct"], colormode="ct")
+        elif "xy" in mode:
+            out["state"]["colormode"] = "xy"
+        return out
 
     def _set_strip(self, lid: str, strip: LedStrip, body: Dict[str, Any]) -> web.Response:
         log.info("Alexa set %s: %s", strip.name, body)
@@ -303,6 +314,13 @@ class EmulatedHue:
             result.append({"success": {prefix + "ct": ct}})
         if changes:
             strip.set(**changes)
+        st = strip.state
+        if "ct" in body and "hue" not in body and "xy" not in body:
+            self._strip_mode[lid] = {"ct": ct, "hs": (st.hue, st.saturation)}
+        elif "xy" in body and "hue" not in body:
+            self._strip_mode[lid] = {"xy": [float(v) for v in body["xy"]], "hs": (st.hue, st.saturation)}
+        elif "hue" in body or "sat" in body:
+            self._strip_mode.pop(lid, None)
         return web.json_response(result)
 
     def _config_json(self) -> Dict[str, Any]:
@@ -333,7 +351,7 @@ class EmulatedHue:
     async def light(self, request: web.Request) -> web.Response:
         lid = request.match_info["id"]
         if lid in self.strips:
-            return web.json_response(self._strip_json(self.strips[lid]))
+            return web.json_response(self._strip_json(lid, self.strips[lid]))
         if lid in self.music:
             return web.json_response(self._music_json(self.music[lid]))
         if lid != LIGHT_ID:
