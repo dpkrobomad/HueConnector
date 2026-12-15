@@ -215,12 +215,12 @@ class LedStrip:
         if sent is None or not sent.on:
             out.append(power_cmd(True))
         if target.music:
-            if sent is None or not sent.music or sent.sensitivity != target.sensitivity:
-                out.append(sensitivity_cmd(target.sensitivity))
+            # Same order as the app: mic on, then sensitivity. A brightness or
+            # colour command here would drop the strip out of music mode.
             if sent is None or not sent.music:
                 out.append(mic_cmd(True))
-            if sent is None or sent.brightness != target.brightness:
-                out.append(brightness_cmd(target.brightness))
+            if sent is None or not sent.music or sent.sensitivity != target.sensitivity:
+                out.append(sensitivity_cmd(target.sensitivity))
             return out
         leaving_music = sent is None or sent.music
         if leaving_music and sent is not None:
