@@ -91,6 +91,7 @@ Each entry is a separate accessory with its own setup code. The first uses `home
 |---|---|---|
 | `name` | `Bedroom Light` | Name of the accessory in Home and for Siri |
 | `address` | – | Bulb's Bluetooth MAC address |
+| `strips` | `[]` | LED strips to add, e.g. `[{"name": "LED Strip", "address": "BE:27:73:00:3E:E1"}]` |
 | `color_temperature` | `true` | Shows the warm/cool slider. Set to `false` for white-only bulbs |
 | `color` | `false` | **Experimental** colour (hue/saturation) support. See below |
 | `ble.poll_interval` | `30` | Seconds between state reads |
@@ -131,6 +132,19 @@ Echo only looks for Hue bridges on **port 80**:
   These only match paths the Hue emulation uses, so other `/api/` routes on that server keep working.
 
 Discovery also needs UDP port 1900 (SSDP) reachable on the bridge.
+
+## Optional: Bluetooth LED strips (ELK-BLEDOM)
+
+Cheap RGB strip controllers that advertise as `ELK-BLEDOM` or `ELK-BLEDDM` (phone apps "duoCo Strip" or "Lotus Lantern") can be added as colour lights. Find the address with `hueconnector scan --all`, then:
+
+```json
+"strips": [{"name": "LED Strip", "address": "BE:27:73:00:3E:E1"}]
+```
+
+- **Apple Home:** each strip becomes another light on the existing accessory, so current pairings pick it up after a restart without scanning a new code. Home may group it with the bulb in one tile; open the tile's settings and choose **Show as Separate Tiles**.
+- **Alexa:** say "Alexa, discover devices" once after adding a strip.
+- The controller reports nothing back, so changes made with its IR remote or phone app aren't seen by Home or Alexa. The bridge holds the Bluetooth connection, so the phone app usually can't connect while it runs.
+- Nothing is sent to the strip until the first command, so restarting the bridge doesn't change it.
 
 ## Optional: iPhone Shortcuts via HTTP
 

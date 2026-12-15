@@ -24,11 +24,14 @@ import logging
 import socket
 import struct
 import time
-from typing import Any, Dict, Optional
+import colorsys
+from typing import Any, Dict, Optional, Sequence
 
 from aiohttp import web
 
 from .bulb import MAX_LEVEL, MAX_MIREDS, MIN_LEVEL, MIN_MIREDS, HueBulb
+from .colour import rgb_to_xy
+from .strip import LedStrip
 
 log = logging.getLogger(__name__)
 
@@ -69,8 +72,11 @@ class EmulatedHue:
         port: int = 80,
         advertise_ip: Optional[str] = None,
         advertise_port: int = 80,
+        strips: Sequence[LedStrip] = (),
     ) -> None:
         self.bulb = bulb
+        # Light "1" is the Hue bulb; strips follow as "2", "3", ...
+        self.strips = {str(i + 2): strip for i, strip in enumerate(strips)}
         self.name = name
         self.host = host
         self.port = port
@@ -192,6 +198,71 @@ class EmulatedHue:
             light["capabilities"] = {"control": {"ct": {"min": MIN_MIREDS, "max": MAX_MIREDS}}}
         return light
 
+    def _all_lights(self) -> Dict[str, Any]:
+        out = {LIGHT_ID: self._light_json()}
+        out.update({lid: self._strip_json(strip) for lid, strip in self.strips.items()})
+        return out
+
+    @staticmethod
+    def _strip_json(strip: LedStrip) -> Dict[str, Any]:
+        st = strip.state
+        r, g, b = colorsys.hsv_to_rgb(st.hue / 360.0, st.saturation / 100.0, 1.0)
+        x, y = rgb_to_xy(r, g, b)
+        return {
+            "state": {
+                "on": st.on,
+                "bri": max(MIN_LEVEL, min(MAX_LEVEL, round(st.brightness * MAX_LEVEL / 100))),
+                "hue": round(st.hue / 360.0 * 65535) % 65536,
+                "sat": round(st.saturation / 100.0 * 254),
+                "xy": [round(x, 4), round(y, 4)],
+                "ct": 366,
+                "effect": "none",
+                "colormode": "hs",
+                "alert": "none",
+                "mode": "homeautomation",
+                "reachable": True,
+            },
+            "type": "Extended color light",
+            "name": strip.name,
+            "modelid": "LCT015",
+            "manufacturername": "Philips",
+            "productname": "Hue color lamp",
+            "uniqueid": _strip_uid(strip.address),
+            "swversion": "1.46.13_r26312",
+        }
+
+    def _set_strip(self, lid: str, strip: LedStrip, body: Dict[str, Any]) -> web.Response:
+        log.info("Alexa set %s: %s", strip.name, body)
+        prefix = f"/lights/{lid}/state/"
+        changes: Dict[str, Any] = {}
+        result = []
+        if "on" in body:
+            changes["on"] = bool(body["on"])
+            result.append({"success": {prefix + "on": changes["on"]}})
+        if "bri" in body:
+            bri = max(MIN_LEVEL, min(MAX_LEVEL, int(body["bri"])))
+            changes["brightness"] = bri * 100 / MAX_LEVEL
+            changes.setdefault("on", True)
+            result.append({"success": {prefix + "bri": bri}})
+        if "hue" in body:
+            changes["hue"] = int(body["hue"]) % 65536 * 360 / 65535
+            result.append({"success": {prefix + "hue": int(body["hue"])}})
+        if "sat" in body:
+            changes["saturation"] = max(0, min(254, int(body["sat"]))) * 100 / 254
+            result.append({"success": {prefix + "sat": int(body["sat"])}})
+        if "xy" in body and "hue" not in body:
+            hue, sat = _xy_to_hs(*body["xy"])
+            changes.update(hue=hue, saturation=sat)
+            result.append({"success": {prefix + "xy": body["xy"]}})
+        if "ct" in body and "hue" not in body and "xy" not in body:
+            # warm-to-cool white: no white channel, so fade from orange-ish to plain white
+            ct = max(MIN_MIREDS, min(MAX_MIREDS, int(body["ct"])))
+            changes.update(hue=30, saturation=(ct - MIN_MIREDS) * 60 / (MAX_MIREDS - MIN_MIREDS))
+            result.append({"success": {prefix + "ct": ct}})
+        if changes:
+            strip.set(**changes)
+        return web.json_response(result)
+
     def _config_json(self) -> Dict[str, Any]:
         return {
             "name": "HueConnector",
@@ -208,28 +279,33 @@ class EmulatedHue:
 
     async def full_state(self, _request: web.Request) -> web.Response:
         return web.json_response(
-            {"lights": {LIGHT_ID: self._light_json()}, "groups": {}, "config": self._config_json()}
+            {"lights": self._all_lights(), "groups": {}, "config": self._config_json()}
         )
 
     async def config(self, _request: web.Request) -> web.Response:
         return web.json_response(self._config_json())
 
     async def lights(self, _request: web.Request) -> web.Response:
-        return web.json_response({LIGHT_ID: self._light_json()})
+        return web.json_response(self._all_lights())
 
     async def light(self, request: web.Request) -> web.Response:
-        if request.match_info["id"] != LIGHT_ID:
-            return _error(3, f"/lights/{request.match_info['id']}", "resource not available")
+        lid = request.match_info["id"]
+        if lid in self.strips:
+            return web.json_response(self._strip_json(self.strips[lid]))
+        if lid != LIGHT_ID:
+            return _error(3, f"/lights/{lid}", "resource not available")
         return web.json_response(self._light_json())
 
     async def set_state(self, request: web.Request) -> web.Response:
         lid = request.match_info["id"]
-        if lid != LIGHT_ID:
+        if lid != LIGHT_ID and lid not in self.strips:
             return _error(3, f"/lights/{lid}", "resource not available")
         try:
             body = json.loads(await request.text() or "{}")
         except ValueError:
             return _error(2, f"/lights/{lid}/state", "body contains invalid json")
+        if lid in self.strips:
+            return self._set_strip(lid, self.strips[lid], body)
         log.info("Alexa set: %s", body)
 
         changes: Dict[str, Any] = {}
@@ -253,6 +329,25 @@ class EmulatedHue:
             self._commanded_at = time.monotonic()
             self.bulb.set(**changes)
         return web.json_response(result)
+
+
+def _xy_to_hs(x: float, y: float):
+    """CIE xy -> (hue 0-360, saturation 0-100), via sRGB."""
+    y = y or 1e-6
+    X, Y = x / y, 1.0
+    Z = (1 - x - y) / y
+    r = X * 1.656492 - Y * 0.354851 - Z * 0.255038
+    g = -X * 0.707196 + Y * 1.655397 + Z * 0.036152
+    b = X * 0.051713 - Y * 0.121364 + Z * 1.011530
+    r, g, b = (max(0.0, c) for c in (r, g, b))
+    m = max(r, g, b) or 1.0
+    h, s, _v = colorsys.rgb_to_hsv(r / m, g / m, b / m)
+    return h * 360, s * 100
+
+
+def _strip_uid(address: str) -> str:
+    d = hashlib.sha1(address.encode()).hexdigest()
+    return "00:17:88:01:" + ":".join(d[i : i + 2] for i in range(0, 8, 2)) + "-0b"
 
 
 def _error(kind: int, address: str, description: str) -> web.Response:

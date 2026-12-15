@@ -22,6 +22,14 @@ def _make_bulb(cfg) -> HueBulb:
     )
 
 
+def _make_strips(cfg):
+    if not cfg["strips"]:
+        return []
+    from .strip import LedStrip
+
+    return [LedStrip(s["address"], s["name"]) for s in cfg["strips"]]
+
+
 def _make_http(cfg, bulb):
     if not cfg["http"]["enabled"]:
         return None
@@ -31,7 +39,7 @@ def _make_http(cfg, bulb):
     return HttpApi(bulb, host=h["host"], port=h["port"], token=h["token"])
 
 
-def _make_services(cfg, bulb):
+def _make_services(cfg, bulb, strips=()):
     """Extra front ends that share the bulb: HTTP API, emulated Hue bridge for Alexa."""
     services = []
     http = _make_http(cfg, bulb)
@@ -49,6 +57,7 @@ def _make_services(cfg, bulb):
                 port=a["port"],
                 advertise_ip=a["advertise_ip"],
                 advertise_port=a["advertise_port"],
+                strips=strips,
             )
         )
     return services
@@ -81,12 +90,15 @@ async def _test(args) -> None:
 
 async def _run_http_only(cfg) -> None:
     bulb = _make_bulb(cfg)
-    services = _make_services(cfg, bulb)
+    strips = _make_strips(cfg)
+    services = _make_services(cfg, bulb, strips)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop.set)
     await bulb.start()
+    for strip in strips:
+        await strip.start()
     try:
         for service in services:
             await service.start()
@@ -94,6 +106,8 @@ async def _run_http_only(cfg) -> None:
     finally:
         for service in reversed(services):
             await service.stop()
+        for strip in strips:
+            await strip.stop()
         await bulb.stop()
 
 
@@ -105,7 +119,8 @@ async def _run_homekit(cfg) -> None:
 
     loop = asyncio.get_running_loop()
     bulb = _make_bulb(cfg)
-    services = _make_services(cfg, bulb)
+    strips = _make_strips(cfg)
+    services = _make_services(cfg, bulb, strips)
     zc = AsyncZeroconf()
     drivers = []
     for home in cfg["homekit"]["homes"]:
@@ -117,7 +132,7 @@ async def _run_homekit(cfg) -> None:
             pincode=pincode,
             async_zeroconf_instance=zc,
         )
-        driver.add_accessory(HueLight(driver, home["name"], bulb))
+        driver.add_accessory(HueLight(driver, home["name"], bulb, strips))
         drivers.append(driver)
 
     stop = asyncio.Event()
@@ -125,6 +140,8 @@ async def _run_homekit(cfg) -> None:
         loop.add_signal_handler(sig, stop.set)
 
     await bulb.start()
+    for strip in strips:
+        await strip.start()
     try:
         for service in services:
             await service.start()
@@ -138,6 +155,8 @@ async def _run_homekit(cfg) -> None:
         await zc.async_close()
         for service in reversed(services):
             await service.stop()
+        for strip in strips:
+            await strip.stop()
         await bulb.stop()
 
 
