@@ -69,6 +69,7 @@ class HueLight(Accessory):
         # Extra lights ride on this accessory as more Lightbulb services, so an
         # existing pairing picks them up without scanning a new code.
         self.strips = [StripService(self, strip) for strip in strips]
+        self.music = [MusicService(self, strip) for strip in strips]
 
     # HomeKit -> bulb
     def _on_homekit_set(self, values: Dict[str, Any]) -> None:
@@ -140,3 +141,35 @@ class StripService:
         HueLight._push(self.char_brightness, state.brightness)
         HueLight._push(self.char_hue, state.hue)
         HueLight._push(self.char_sat, state.saturation)
+
+
+class MusicService:
+    """Music mode of an LED strip as a dimmable light: On = react to sound, Brightness = mic sensitivity."""
+
+    def __init__(self, accessory: Accessory, strip: LedStrip) -> None:
+        self.strip = strip
+        serv = accessory.add_preload_service("Lightbulb", chars=["On", "Brightness", "Name"])
+        serv.configure_char("Name", value=f"{strip.name} Music")
+        self.char_on = serv.configure_char("On", value=strip.state.music)
+        self.char_sensitivity = serv.configure_char("Brightness", value=strip.state.sensitivity)
+        serv.setter_callback = self._on_homekit_set
+        strip.add_listener(self._on_strip_state)
+
+    def _on_homekit_set(self, values: Dict[str, Any]) -> None:
+        log.info("HomeKit set %s Music: %s", self.strip.name, values)
+        changes: Dict[str, Any] = {}
+        if "On" in values:
+            changes["music"] = bool(values["On"])
+        if "Brightness" in values:
+            if values["Brightness"] <= 0:
+                changes["music"] = False
+            else:
+                changes["sensitivity"] = values["Brightness"]
+                changes.setdefault("music", True)
+        if changes.get("music") is False:
+            changes["on"] = True  # back to the plain colour, not off
+        self.strip.set(**changes)
+
+    def _on_strip_state(self, state: StripState) -> None:
+        HueLight._push(self.char_on, state.music)
+        HueLight._push(self.char_sensitivity, state.sensitivity)

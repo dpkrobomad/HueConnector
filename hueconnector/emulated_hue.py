@@ -77,6 +77,8 @@ class EmulatedHue:
         self.bulb = bulb
         # Light "1" is the Hue bulb; strips follow as "2", "3", ...
         self.strips = {str(i + 2): strip for i, strip in enumerate(strips)}
+        # then each strip's music mode, a dimmable light whose level is the mic sensitivity
+        self.music = {str(i + 2 + len(strips)): strip for i, strip in enumerate(strips)}
         self.name = name
         self.host = host
         self.port = port
@@ -201,7 +203,47 @@ class EmulatedHue:
     def _all_lights(self) -> Dict[str, Any]:
         out = {LIGHT_ID: self._light_json()}
         out.update({lid: self._strip_json(strip) for lid, strip in self.strips.items()})
+        out.update({lid: self._music_json(strip) for lid, strip in self.music.items()})
         return out
+
+    @staticmethod
+    def _music_json(strip: LedStrip) -> Dict[str, Any]:
+        st = strip.state
+        return {
+            "state": {
+                "on": st.music,
+                "bri": max(MIN_LEVEL, min(MAX_LEVEL, round(st.sensitivity * MAX_LEVEL / 100))),
+                "alert": "none",
+                "mode": "homeautomation",
+                "reachable": True,
+            },
+            "type": "Dimmable light",
+            "name": f"{strip.name} Music",
+            "modelid": "LWB010",
+            "manufacturername": "Philips",
+            "productname": "Hue white lamp",
+            "uniqueid": _strip_uid(strip.address + "|music"),
+            "swversion": "1.46.13_r26312",
+        }
+
+    def _set_music(self, lid: str, strip: LedStrip, body: Dict[str, Any]) -> web.Response:
+        log.info("Alexa set %s Music: %s", strip.name, body)
+        prefix = f"/lights/{lid}/state/"
+        changes: Dict[str, Any] = {}
+        result = []
+        if "on" in body:
+            changes["music"] = bool(body["on"])
+            result.append({"success": {prefix + "on": changes["music"]}})
+        if "bri" in body:
+            bri = max(MIN_LEVEL, min(MAX_LEVEL, int(body["bri"])))
+            changes["sensitivity"] = bri * 100 / MAX_LEVEL
+            changes.setdefault("music", True)
+            result.append({"success": {prefix + "bri": bri}})
+        if changes.get("music") is False:
+            changes["on"] = True  # back to the plain colour, not off
+        if changes:
+            strip.set(**changes)
+        return web.json_response(result)
 
     @staticmethod
     def _strip_json(strip: LedStrip) -> Dict[str, Any]:
@@ -292,13 +334,15 @@ class EmulatedHue:
         lid = request.match_info["id"]
         if lid in self.strips:
             return web.json_response(self._strip_json(self.strips[lid]))
+        if lid in self.music:
+            return web.json_response(self._music_json(self.music[lid]))
         if lid != LIGHT_ID:
             return _error(3, f"/lights/{lid}", "resource not available")
         return web.json_response(self._light_json())
 
     async def set_state(self, request: web.Request) -> web.Response:
         lid = request.match_info["id"]
-        if lid != LIGHT_ID and lid not in self.strips:
+        if lid != LIGHT_ID and lid not in self.strips and lid not in self.music:
             return _error(3, f"/lights/{lid}", "resource not available")
         try:
             body = json.loads(await request.text() or "{}")
@@ -306,6 +350,8 @@ class EmulatedHue:
             return _error(2, f"/lights/{lid}/state", "body contains invalid json")
         if lid in self.strips:
             return self._set_strip(lid, self.strips[lid], body)
+        if lid in self.music:
+            return self._set_music(lid, self.music[lid], body)
         log.info("Alexa set: %s", body)
 
         changes: Dict[str, Any] = {}

@@ -135,7 +135,7 @@ Discovery also needs UDP port 1900 (SSDP) reachable on the bridge.
 
 ## Optional: Bluetooth LED strips (ELK-BLEDOM)
 
-Cheap RGB strip controllers that advertise as `ELK-BLEDOM` or `ELK-BLEDDM` (phone apps "duoCo Strip" or "Lotus Lantern") can be added as colour lights. Find the address with `hueconnector scan --all`, then:
+Cheap RGB strip controllers that advertise as `ELK-BLEDOM` or `ELK-BLEDDM` (phone apps "duoCo Strip", "Lotus Lantern" or "LotusLamp X") can be added as colour lights. Find the address with `hueconnector scan --all`, then:
 
 ```json
 "strips": [{"name": "LED Strip", "address": "BE:27:73:00:3E:E1"}]
@@ -143,6 +143,7 @@ Cheap RGB strip controllers that advertise as `ELK-BLEDOM` or `ELK-BLEDDM` (phon
 
 - **Apple Home:** each strip becomes another light on the existing accessory, so current pairings pick it up after a restart without scanning a new code. Home may group it with the bulb in one tile; open the tile's settings and choose **Show as Separate Tiles**.
 - **Alexa:** say "Alexa, discover devices" once after adding a strip.
+- **Music mode:** each strip also gets a "<name> Music" light that switches on the controller's built-in microphone. Its brightness sets the microphone sensitivity, e.g. "Alexa, set LED Strip Music to 40%". Turning it off returns the strip to its last colour, and choosing a colour also leaves music mode. These commands use the LotusLamp X format (`7e 07 07 …`, `7e 07 06 …`); the `7e 04 …` versions published for other controllers did nothing on an ELK-BLEDDM.
 - The controller reports nothing back, so changes made with its IR remote or phone app aren't seen by Home or Alexa. The bridge holds the Bluetooth connection, so the phone app usually can't connect while it runs.
 - Nothing is sent to the strip until the first command, so restarting the bridge doesn't change it.
 

@@ -5,6 +5,10 @@ commands written to characteristic FFF3 and report nothing back, so the state
 here is simply the last one sent. Nothing is written until the first command,
 so restarting the bridge never changes the strip. Brightness and colour are separate commands:
 colour is sent at full value and brightness scales it.
+
+Music mode uses the controller's own microphone. Its commands use 0x07 as the
+second byte (LotusLamp X format); the 0x04 variants published for other
+controllers are ignored by this strip.
 """
 from __future__ import annotations
 
@@ -33,6 +37,15 @@ def brightness_cmd(pct: int) -> bytes:
     return _cmd(0x01, max(0, min(100, pct)), 0x00, 0x00, 0x00, 0x00)
 
 
+def mic_cmd(on: bool) -> bytes:
+    return bytes([0x7E, 0x07, 0x07, 0x01 if on else 0x00, 0xFF, 0xFF, 0xFF, 0x00, 0xEF])
+
+
+def sensitivity_cmd(pct: int) -> bytes:
+    level = round(max(0, min(100, pct)) * 255 / 100)
+    return bytes([0x7E, 0x07, 0x06, level, 0xFF, 0xFF, 0xFF, 0x00, 0xEF])
+
+
 def colour_cmd(hue: float, sat: float) -> bytes:
     r, g, b = colorsys.hsv_to_rgb((hue % 360) / 360.0, max(0.0, min(100.0, sat)) / 100.0, 1.0)
     return _cmd(0x05, 0x03, round(r * 255), round(g * 255), round(b * 255), 0x00)
@@ -44,6 +57,8 @@ class StripState:
     brightness: int = 100  # 1..100 %
     hue: float = 0.0  # 0..360
     saturation: float = 0.0  # 0..100; 0 = white
+    music: bool = False  # react to sound through the controller's microphone
+    sensitivity: int = 50  # microphone sensitivity, 1..100 %
 
 
 Listener = Callable[[StripState], None]
@@ -78,11 +93,29 @@ class LedStrip:
         brightness: Optional[int] = None,
         hue: Optional[float] = None,
         saturation: Optional[float] = None,
+        music: Optional[bool] = None,
+        sensitivity: Optional[int] = None,
     ) -> None:
-        """Change the target state. Non-blocking; the writer sends only what differs."""
-        changes = {k: v for k, v in (("on", on), ("brightness", brightness), ("hue", hue), ("saturation", saturation)) if v is not None}
-        if "brightness" in changes:
-            changes["brightness"] = int(max(1, min(100, round(changes["brightness"]))))
+        """Change the target state. Non-blocking; the writer sends only what differs.
+
+        Music mode needs the strip on; turning the strip off or choosing a
+        colour leaves music mode.
+        """
+        changes = {
+            k: v
+            for k, v in (
+                ("on", on), ("brightness", brightness), ("hue", hue), ("saturation", saturation),
+                ("music", music), ("sensitivity", sensitivity),
+            )
+            if v is not None
+        }
+        for key in ("brightness", "sensitivity"):
+            if key in changes:
+                changes[key] = int(max(1, min(100, round(changes[key]))))
+        if changes.get("music"):
+            changes.setdefault("on", True)
+        if changes.get("on") is False or (("hue" in changes or "saturation" in changes) and "music" not in changes):
+            changes["music"] = False
         new = replace(self.state, **changes)
         if new == self.state:
             return
@@ -181,8 +214,19 @@ class LedStrip:
         out = []
         if sent is None or not sent.on:
             out.append(power_cmd(True))
-        if sent is None or (sent.hue, sent.saturation) != (target.hue, target.saturation):
+        if target.music:
+            if sent is None or not sent.music or sent.sensitivity != target.sensitivity:
+                out.append(sensitivity_cmd(target.sensitivity))
+            if sent is None or not sent.music:
+                out.append(mic_cmd(True))
+            if sent is None or sent.brightness != target.brightness:
+                out.append(brightness_cmd(target.brightness))
+            return out
+        leaving_music = sent is None or sent.music
+        if leaving_music and sent is not None:
+            out.append(mic_cmd(False))
+        if leaving_music or (sent.hue, sent.saturation) != (target.hue, target.saturation):
             out.append(colour_cmd(target.hue, target.saturation))
-        if sent is None or sent.brightness != target.brightness:
+        if leaving_music or sent.brightness != target.brightness:
             out.append(brightness_cmd(target.brightness))
         return out
